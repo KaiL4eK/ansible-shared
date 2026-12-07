@@ -66,13 +66,16 @@
     method: POST
     headers: "{{ vllm_verify_headers }}"
     body_format: json
-    body:
-      model: "{{ vllm_verify_model_id }}"
-      messages:
-        - role: user
-          content: "{{ vllm_verify_prompt }}"
-      max_tokens: "{{ vllm_verify_max_tokens | int }}"
-      temperature: "{{ vllm_verify_temperature }}"
+    # Body is a single Jinja dict expression: scalar templates in quoted YAML
+    # strings render as JSON strings, which strict deserializers (vLLM Rust
+    # frontend) reject for numeric fields (max_tokens, temperature).
+    body: >-
+      {{ {
+        'model': vllm_verify_model_id,
+        'messages': [{'role': 'user', 'content': vllm_verify_prompt}],
+        'max_tokens': vllm_verify_max_tokens | int,
+        'temperature': vllm_verify_temperature | float
+      } }}
     return_content: true
     timeout: "{{ vllm_verify_timeout }}"
   no_log: true
@@ -123,15 +126,15 @@
     method: POST
     headers: "{{ vllm_verify_headers }}"
     body_format: json
-    body:
-      model: "{{ vllm_verify_model_id }}"
-      messages:
-        - role: user
-          content: "{{ vllm_verify_tool_prompt }}"
-      tools: "{{ vllm_verify_tools | from_json }}"
-      tool_choice: auto
-      max_tokens: "{{ vllm_verify_max_tokens | int }}"
-      temperature: "{{ vllm_verify_temperature }}"
+    body: >-
+      {{ {
+        'model': vllm_verify_model_id,
+        'messages': [{'role': 'user', 'content': vllm_verify_tool_prompt}],
+        'tools': vllm_verify_tools | from_json,
+        'tool_choice': 'auto',
+        'max_tokens': vllm_verify_max_tokens | int,
+        'temperature': vllm_verify_temperature | float
+      } }}
     return_content: true
     timeout: "{{ vllm_verify_timeout }}"
   no_log: true
