@@ -7,11 +7,12 @@ http {
   server {
     listen {{ bifrost_llm_proxy_metrics_listen_port }};
 
-    # Unauthenticated metrics endpoint. The Basic auth header is added here so
-    # external scrapers do not need Bifrost admin credentials.
+    # Unauthenticated metrics endpoint. The Basic auth header directive is
+    # include'd from a Secret-backed volume (/etc/nginx/metrics-auth) so the
+    # admin credentials stay out of this ConfigMap.
     location = {{ bifrost_llm_proxy_metrics_path }} {
       proxy_pass http://{{ bifrost_llm_proxy_metrics_upstream_host | trim }}:{{ bifrost_llm_proxy_metrics_upstream_port }}{{ bifrost_llm_proxy_metrics_path }};
-      proxy_set_header Authorization "Basic {{ (bifrost_llm_proxy_metrics_upstream_user ~ ':' ~ bifrost_llm_proxy_metrics_upstream_password) | b64encode }}";
+      include /etc/nginx/metrics-auth/*.conf;
       proxy_set_header Host $host;
     }
 

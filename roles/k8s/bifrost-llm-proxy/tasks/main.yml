@@ -19,6 +19,54 @@
     - bifrost_llm_proxy_logs_store_type == 'postgres'
     - bifrost_llm_proxy_logs_postgres_enabled | bool
 
+- name: Validate config-store PostgreSQL inputs
+  ansible.builtin.assert:
+    that:
+      - bifrost_llm_proxy_postgres_host | length > 0
+      - bifrost_llm_proxy_postgres_port | int in range(1, 65536)
+      - bifrost_llm_proxy_postgres_db | length > 0
+      - bifrost_llm_proxy_postgres_user | length > 0
+      # Inline password and existingSecret are mutually exclusive (chart
+      # contract): in existingSecret mode the chart renders
+      # env.BIFROST_POSTGRES_PASSWORD into config.json.
+      - (bifrost_llm_proxy_postgres_password | length > 0) != (bifrost_llm_proxy_postgres_existing_secret | length > 0)
+      - bifrost_llm_proxy_postgres_existing_secret_password_key | length > 0
+    fail_msg: >-
+      Config-store PostgreSQL requires host, port, database, user, exactly one
+      of inline password or existingSecret, and a password key for the
+      existingSecret mode
+      (password non-empty: {{ bifrost_llm_proxy_postgres_password | length > 0 }},
+      existingSecret: '{{ bifrost_llm_proxy_postgres_existing_secret }}').
+  when: bifrost_llm_proxy_postgres_enabled | bool
+
+- name: Validate governance auth inputs
+  ansible.builtin.assert:
+    that:
+      # Inline admin credentials and existingSecret are mutually exclusive:
+      # in existingSecret mode the chart renders env.BIFROST_ADMIN_USERNAME /
+      # env.BIFROST_ADMIN_PASSWORD into config.json.
+      - (bifrost_llm_proxy_auth_admin_password | length > 0) != (bifrost_llm_proxy_auth_admin_existing_secret | length > 0)
+      - bifrost_llm_proxy_auth_admin_existing_secret_username_key | length > 0
+      - bifrost_llm_proxy_auth_admin_existing_secret_password_key | length > 0
+    fail_msg: >-
+      Governance auth requires exactly one of inline admin credentials or an
+      existingSecret, plus non-empty username/password keys for the
+      existingSecret mode
+      (inline password non-empty: {{ bifrost_llm_proxy_auth_admin_password | length > 0 }},
+      existingSecret: '{{ bifrost_llm_proxy_auth_admin_existing_secret }}').
+
+- name: Validate metrics proxy inputs
+  ansible.builtin.assert:
+    that:
+      - bifrost_llm_proxy_metrics_upstream_user | length > 0
+      - bifrost_llm_proxy_metrics_upstream_password | length > 0
+    fail_msg: >-
+      Metrics proxy requires non-empty upstream credentials: they become the
+      injected Basic auth header via a Secret-backed include. In
+      existingSecret mode the auth defaults resolve to blank inputs, so pass
+      bifrost_llm_proxy_metrics_upstream_user/password explicitly.
+  when: bifrost_llm_proxy_metrics_enabled | bool
+
 - name: Validate custom plugin entries
   vars:
     bifrost_llm_proxy_plugins_custom_names: >-
@@ -53,6 +101,64 @@
       bifrost_llm_proxy_log_retention_days must be a number
       (got {{ bifrost_llm_proxy_log_retention_days | type_debug }}).
 
+- name: Collect referenced credential Secret preflight inputs
+  vars:
+    bifrost_llm_proxy_secret_candidates:
+      - secret_name: "{{ bifrost_llm_proxy_postgres_existing_secret }}"
+        secret_keys:
+          - "{{ bifrost_llm_proxy_postgres_existing_secret_password_key }}"
+      - secret_name: "{{ bifrost_llm_proxy_logs_postgres_existing_secret }}"
+        secret_keys:
+          - "{{ bifrost_llm_proxy_logs_postgres_existing_secret_password_key }}"
+      - secret_name: "{{ bifrost_llm_proxy_auth_admin_existing_secret }}"
+        secret_keys:
+          - "{{ bifrost_llm_proxy_auth_admin_existing_secret_username_key }}"
+          - "{{ bifrost_llm_proxy_auth_admin_existing_secret_password_key }}"
+  ansible.builtin.set_fact:
+    bifrost_llm_proxy_secrets_to_check: >-
+      {{ bifrost_llm_proxy_secret_candidates
+         | selectattr('secret_name', '!=', '')
+         | list }}
+
+- name: Look up referenced credential Secrets
+  # no_log: the k8s_info result carries base64-encoded secret values.
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Secret
+    namespace: "{{ bifrost_llm_proxy_namespace }}"
+    name: "{{ item['secret_name'] }}"
+  loop: "{{ bifrost_llm_proxy_secrets_to_check }}"
+  register: bifrost_llm_proxy_secret_preflight
+  no_log: true
+  when: bifrost_llm_proxy_secrets_to_check | length > 0
+
+- name: Validate referenced credential Secrets exist with required keys
+  # Existence and key presence only: values are not decoded on the controller
+  # (the chart reads them inside the cluster via secretKeyRef). Zip pairs each
+  # lookup result with its spec because assert conditions cannot reference
+  # loop.index0 (loop vars other than the loop item are not visible to the
+  # assert templar).
+  vars:
+    bifrost_llm_proxy_preflight_pairs: >-
+      {{ bifrost_llm_proxy_secret_preflight.results
+         | zip(bifrost_llm_proxy_secrets_to_check) | list }}
+  ansible.builtin.assert:
+    that:
+      - pair[0].resources | length == 1
+      - pair[1]['secret_keys']
+        | reject('in', pair[0].resources[0].data | default({}))
+        | list | length == 0
+    fail_msg: >-
+      Credential Secret preflight failed for '{{ pair[1]['secret_name'] }}' in
+      namespace {{ bifrost_llm_proxy_namespace }}: the Secret is missing or
+      lacks required keys {{ pair[1]['secret_keys'] }}. Publish the Secrets
+      first (the consumer create-secrets playbook) and make sure the kubeconfig
+      can read Secrets in the namespace.
+  loop: "{{ bifrost_llm_proxy_preflight_pairs }}"
+  loop_control:
+    loop_var: pair
+  when: bifrost_llm_proxy_secrets_to_check | length > 0
+
 - name: Add Bifrost LLM Proxy helm repository
   kubernetes.core.helm_repository:
     name: "{{ bifrost_llm_proxy_chart_repo_name }}"
@@ -77,6 +183,11 @@
         pullPolicy: "{{ bifrost_llm_proxy_image_pull_policy }}"
       replicaCount: "{{ bifrost_llm_proxy_replica_count }}"
       strategy: "{{ bifrost_llm_proxy_strategy }}"
+      # Consumer-provided annotations (e.g. a checksum over the credential
+      # values) to roll pods when Secrets change: in existingSecret mode
+      # config.json is static so the chart checksum no longer reacts to
+      # credential rotation.
+      podAnnotations: "{{ bifrost_llm_proxy_pod_annotations }}"
       ingress:
         enabled: "{{ bifrost_llm_proxy_ingress_enabled | bool }}"
         className: "{{ bifrost_llm_proxy_ingress_class_name }}"
@@ -103,8 +214,19 @@
           isEnabled: false
         governance:
           authConfig:
-            adminUsername: "{{ bifrost_llm_proxy_auth_admin_user }}"
-            adminPassword: "{{ bifrost_llm_proxy_auth_admin_password }}"
+            # Inline credentials and existingSecret are mutually exclusive
+            # (asserted): in existingSecret mode the chart renders
+            # env.BIFROST_ADMIN_USERNAME / env.BIFROST_ADMIN_PASSWORD and the
+            # pod receives the values via secretKeyRef.
+            adminUsername: "{{ bifrost_llm_proxy_auth_admin_user if (bifrost_llm_proxy_auth_admin_existing_secret | length == 0) else omit }}"
+            adminPassword: "{{ bifrost_llm_proxy_auth_admin_password if (bifrost_llm_proxy_auth_admin_existing_secret | length == 0) else omit }}"
+            existingSecret: "{{ bifrost_llm_proxy_auth_admin_existing_secret if (bifrost_llm_proxy_auth_admin_existing_secret | length > 0) else omit }}"
+            usernameKey: >-
+              {{ bifrost_llm_proxy_auth_admin_existing_secret_username_key
+                 if (bifrost_llm_proxy_auth_admin_existing_secret | length > 0) else omit }}
+            passwordKey: >-
+              {{ bifrost_llm_proxy_auth_admin_existing_secret_password_key
+                 if (bifrost_llm_proxy_auth_admin_existing_secret | length > 0) else omit }}
             isEnabled: "{{ bifrost_llm_proxy_auth_enabled | bool }}"
             disableAuthOnInference: "{{ bifrost_llm_proxy_auth_disable_auth_on_inference | bool }}"
         client:
@@ -124,8 +246,15 @@
           host: "{{ bifrost_llm_proxy_postgres_host }}"
           port: "{{ bifrost_llm_proxy_postgres_port }}"
           user: "{{ bifrost_llm_proxy_postgres_user }}"
-          password: "{{ bifrost_llm_proxy_postgres_password }}"
+          # Inline password and existingSecret are mutually exclusive
+          # (asserted): in existingSecret mode the chart renders
+          # env.BIFROST_POSTGRES_PASSWORD and the pod receives the value via
+          # secretKeyRef, keeping the password out of the chart ConfigMap and
+          # Helm release values.
+          password: "{{ bifrost_llm_proxy_postgres_password if (bifrost_llm_proxy_postgres_existing_secret | length == 0) else omit }}"
           database: "{{ bifrost_llm_proxy_postgres_db }}"
+          existingSecret: "{{ bifrost_llm_proxy_postgres_existing_secret if (bifrost_llm_proxy_postgres_existing_secret | length > 0) else omit }}"
+          passwordKey: "{{ bifrost_llm_proxy_postgres_existing_secret_password_key if (bifrost_llm_proxy_postgres_existing_secret | length > 0) else omit }}"
       storage:
         mode: postgres
         persistence:
@@ -172,6 +301,35 @@
     bifrost_llm_proxy_metrics_nginx_conf: "{{ lookup('ansible.builtin.template', 'metrics-nginx.conf.j2') }}"
   when: bifrost_llm_proxy_metrics_enabled | bool
 
+- name: Render Bifrost LLM Proxy metrics nginx auth directive
+  # The Basic auth header the proxy injects on upstream requests; rendered as
+  # a complete nginx directive and delivered as a Secret-backed include file
+  # so the credentials never land in the metrics ConfigMap.
+  ansible.builtin.set_fact:
+    bifrost_llm_proxy_metrics_auth_directive: >-
+      proxy_set_header Authorization "Basic {{ (bifrost_llm_proxy_metrics_upstream_user ~ ':' ~ bifrost_llm_proxy_metrics_upstream_password) | b64encode }}";
+  when: bifrost_llm_proxy_metrics_enabled | bool
+  no_log: true
+
+- name: Deploy Bifrost LLM Proxy metrics nginx auth Secret
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ bifrost_llm_proxy_metrics_auth_secret_name }}"
+        namespace: "{{ bifrost_llm_proxy_namespace }}"
+        labels:
+          app.kubernetes.io/name: "{{ bifrost_llm_proxy_metrics_name }}"
+          app.kubernetes.io/part-of: "{{ bifrost_llm_proxy_release_name }}"
+      type: Opaque
+      stringData:
+        auth.conf: "{{ bifrost_llm_proxy_metrics_auth_directive }}"
+  when: bifrost_llm_proxy_metrics_enabled | bool
+  no_log: true
+  diff: false
+
 - name: Deploy Bifrost LLM Proxy metrics nginx ConfigMap
   kubernetes.core.k8s:
     state: present
@@ -213,6 +371,9 @@
             annotations:
               # Roll the pods whenever the rendered nginx config changes.
               checksum/config: "{{ bifrost_llm_proxy_metrics_nginx_conf | hash('sha1') }}"
+              # Roll the pods when the Secret-backed auth directive changes:
+              # the config itself does not contain the credentials.
+              checksum/auth-directive: "{{ bifrost_llm_proxy_metrics_auth_directive | hash('sha256') }}"
           spec:
             containers:
               - name: nginx
@@ -246,10 +407,18 @@
                     mountPath: /etc/nginx/nginx.conf
                     subPath: nginx.conf
                     readOnly: true
+                  # Secret-backed include with the upstream Basic auth header
+                  # directive (see the include in metrics-nginx.conf.j2).
+                  - name: metrics-auth
+                    mountPath: /etc/nginx/metrics-auth
+                    readOnly: true
             volumes:
               - name: nginx-config
                 configMap:
                   name: "{{ bifrost_llm_proxy_metrics_name }}"
+              - name: metrics-auth
+                secret:
+                  secretName: "{{ bifrost_llm_proxy_metrics_auth_secret_name }}"
   when: bifrost_llm_proxy_metrics_enabled | bool
 
 - name: Deploy Bifrost LLM Proxy metrics nginx Service
