@@ -15,6 +15,12 @@ k8s_docker_registry_gc_config_path: /etc/distribution/config.yml
 k8s_docker_registry_gc_delete_untagged: true
 k8s_docker_registry_gc_rollout_timeout: 10m
 
+# Transient API-error retries for every kubectl call in the GC script: the API
+# endpoints flap intermittently (401 Unauthorized / connection errors), and the
+# healthy endpoint answers seconds later.
+k8s_docker_registry_gc_kubectl_max_attempts: 5
+k8s_docker_registry_gc_kubectl_retry_backoff_seconds: 5
+
 # Tested Bitnami kubectl v1.37.2 image, pinned by digest; keep within one minor of the API server.
 k8s_docker_registry_gc_image: bitnami/kubectl@sha256:bedd34c910e2a5ce9836813d16444af449d7fe07a29136d59f34e861e8e660c5
 k8s_docker_registry_gc_image_pull_policy: IfNotPresent

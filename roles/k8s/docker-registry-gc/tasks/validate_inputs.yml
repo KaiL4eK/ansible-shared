@@ -19,3 +19,20 @@
     fail_msg: >-
       Required inputs are empty: {{ k8s_docker_registry_gc_empty_inputs | join(', ') }}.
       Supply them from the consumer playbook.
+
+- name: Assert registry garbage-collection retry inputs are integers
+  ansible.builtin.assert:
+    that:
+      - >-
+        k8s_docker_registry_gc_kubectl_max_attempts | string ==
+        k8s_docker_registry_gc_kubectl_max_attempts | int | string
+      - k8s_docker_registry_gc_kubectl_max_attempts | int > 0
+      - >-
+        k8s_docker_registry_gc_kubectl_retry_backoff_seconds | string ==
+        k8s_docker_registry_gc_kubectl_retry_backoff_seconds | int | string
+      - k8s_docker_registry_gc_kubectl_retry_backoff_seconds | int >= 0
+    fail_msg: >-
+      k8s_docker_registry_gc_kubectl_max_attempts must be a positive integer and
+      k8s_docker_registry_gc_kubectl_retry_backoff_seconds a non-negative integer;
+      got max_attempts={{ k8s_docker_registry_gc_kubectl_max_attempts }},
+      backoff_seconds={{ k8s_docker_registry_gc_kubectl_retry_backoff_seconds }}.
