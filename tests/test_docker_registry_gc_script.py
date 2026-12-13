@@ -37,6 +37,8 @@ case "$*" in
     count_and_fail set-env "${FAIL_SET_ENV_TIMES:-0}" "$TRANSIENT_KUBECTL_ERROR" ;;
   *" rollout status "*)
     count_and_fail rollout "${FAIL_ROLLOUT_TIMES:-0}" "$TRANSIENT_KUBECTL_ERROR" ;;
+  *" get deployment "*)
+    count_and_fail get-deployment "${FAIL_GET_DEPLOYMENT_TIMES:-0}" "$TRANSIENT_KUBECTL_ERROR" ;;
   *" exec "*)
     count_and_fail exec "${FAIL_EXEC_TIMES:-0}" "$TRANSIENT_EXEC_ERROR"
     if [[ -n "${GC_STDERR:-}" ]]; then printf '%s\\n' "$GC_STDERR" >&2; fi
@@ -158,7 +160,8 @@ def test_gc_script_retries_transient_api_errors(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
-    assert "transient API error" in result.stdout
+    assert "transient API error" in result.stderr
+    assert "[registry-gc]" not in result.stdout
     # 2 failed attempts plus the successful one.
     assert exec_invocation_count(commands) == 3
     assert unset_env_command_count(commands) == 1
@@ -185,7 +188,7 @@ def test_gc_script_gives_up_after_transient_attempts_exhausted(tmp_path):
 
     assert result.returncode == 1
     assert exec_invocation_count(commands) == 3
-    assert "transient API error" in result.stdout
+    assert "transient API error" in result.stderr
     assert TRANSIENT_EXEC_ERROR in result.stderr
     # The exit trap still restores write access after giving up.
     assert unset_env_command_count(commands) == 1
@@ -208,5 +211,23 @@ def test_gc_script_rejects_invalid_retry_settings(tmp_path):
     result, commands = run_gc_script(tmp_path, max_attempts="0")
 
     assert result.returncode != 0
-    assert "KUBECTL_MAX_ATTEMPTS" in result.stdout
+    assert "KUBECTL_MAX_ATTEMPTS" in result.stderr
     assert not commands
+
+
+def test_gc_script_retries_read_only_state_get(tmp_path):
+    # Regression: a transient failure on the deployment read-only state GET used
+    # to pollute the captured stdout with a retry log line, so the validation
+    # block saw the log text instead of the jsonpath output and aborted the run
+    # with "unexpected read-only environment state" (HomeLab issue #45).
+    result, commands = run_gc_script(
+        tmp_path,
+        gc_exit_code=0,
+        fail_counts={"get_deployment": 1},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "unexpected read-only environment state" not in result.stderr
+    assert "transient API error" in result.stderr
+    assert unset_env_command_count(commands) == 1
+    assert "rollout status deployment/docker-registry" in commands[-1]

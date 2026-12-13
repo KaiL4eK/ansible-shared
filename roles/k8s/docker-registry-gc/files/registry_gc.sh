@@ -23,8 +23,10 @@ kubectl_max_attempts="${KUBECTL_MAX_ATTEMPTS:-5}"
 kubectl_retry_backoff_seconds="${KUBECTL_RETRY_BACKOFF_SECONDS:-5}"
 kubectl_stderr_file=/tmp/registry-gc-kubectl-stderr.log
 
+# All script logging goes to stderr: command-substitution callers capture
+# retry_kubectl stdout, and a log line on stdout would corrupt captured values.
 log() {
-  printf '[registry-gc] %s\n' "$*"
+  printf '[registry-gc] %s\n' "$*" >&2
 }
 
 fail() {
