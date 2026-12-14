@@ -1,0 +1,130 @@
+---
+- name: Validate preload inputs
+  # The wait phase only polls the job id fact left by start, so the model
+  # id is required in start mode only (include vars do not carry over
+  # between two include_role invocations).
+  ansible.builtin.assert:
+    that:
+      - hf_preload_mode in ['start', 'wait']
+      - hf_preload_mode != 'start' or hf_preload_model_id | length > 0
+    fail_msg: >-
+      Invalid hf-preload inputs:
+      hf_preload_mode='{{ hf_preload_mode }}' must be 'start' or 'wait';
+      hf_preload_model_id='{{ hf_preload_model_id }}' must be a non-empty
+      Hugging Face repository id in start mode
+
+- name: Ensure role directories exist on the host
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - "{{ hf_preload_remote_dir }}"
+    - "{{ hf_preload_cache_dir }}"
+  when: hf_preload_mode == 'start'
+
+- name: Copy the snapshot download script
+  ansible.builtin.copy:
+    src: snapshot_download.py
+    dest: "{{ hf_preload_remote_dir }}/snapshot_download.py"
+    mode: '0644'
+  when: hf_preload_mode == 'start'
+
+- name: Render the token env file
+  ansible.builtin.template:
+    src: hf-preload.env.j2
+    dest: "{{ hf_preload_remote_dir }}/hf-preload.env"
+    mode: '0600'
+  when:
+    - hf_preload_mode == 'start'
+    - hf_preload_hf_token | length > 0
+  # The rendered file carries the Hugging Face token; no_log also disables
+  # the diff so the token never reaches playbook output.
+  no_log: true
+
+- name: Check free disk space under the cache directory
+  ansible.builtin.command:
+    cmd: "df --output=avail -BG {{ hf_preload_cache_dir }}"
+  register: hf_preload_disk_free
+  changed_when: false
+  when:
+    - hf_preload_mode == 'start'
+    - hf_preload_min_free_disk_gb | int > 0
+
+- name: Assert enough free disk space for the checkpoint
+  ansible.builtin.assert:
+    that:
+      - >-
+        (hf_preload_disk_free.stdout_lines[-1] | trim | regex_replace('G$', '') | int)
+        >= (hf_preload_min_free_disk_gb | int)
+    fail_msg: >-
+      Not enough free disk space for the checkpoint:
+      {{ hf_preload_disk_free.stdout_lines[-1] | trim }} available,
+      {{ hf_preload_min_free_disk_gb }} GiB required
+  when:
+    - hf_preload_mode == 'start'
+    - hf_preload_min_free_disk_gb | int > 0
+
+- name: Pull the downloader image
+  ansible.builtin.command:
+    cmd: "docker pull {{ hf_preload_download_image }}"
+  register: hf_preload_downloader_pull
+  changed_when: "'up to date' not in hf_preload_downloader_pull.stdout"
+  when: hf_preload_mode == 'start'
+
+- name: Remove a stale preload container from an interrupted run
+  ansible.builtin.command:
+    cmd: "docker rm -f {{ hf_preload_container_name }}"
+  register: hf_preload_stale_removal
+  # rc 0 → a leftover container was removed (changed). rc != 0 is acceptable
+  # when there is nothing left to remove: "No such container" (already gone)
+  # and "removal ... already in progress" (--rm is auto-removing it right
+  # now, the name frees up momentarily). Any other failure must stop the
+  # play: the download start below dispatches with poll: 0, which hides an
+  # instant docker-run death, and a surviving container would kill it
+  # silently with a name conflict.
+  changed_when: hf_preload_stale_removal.rc == 0
+  failed_when: >-
+    hf_preload_stale_removal.rc != 0
+    and 'No such container' not in hf_preload_stale_removal.stderr
+    and 'already in progress' not in hf_preload_stale_removal.stderr
+  when: hf_preload_mode == 'start'
+
+- name: Start the checkpoint download in the background
+  # The download runs as an Ansible async job: poll: 0 returns the job id
+  # immediately, and the wait phase (hf_preload_mode: wait, typically in a
+  # later pre_task or play) blocks on it via async_status. Host networking
+  # follows the llm/vllm bridge-DNS workaround for huggingface.co. The job
+  # installs huggingface_hub itself, so only python is required from the
+  # downloader image; progress bars stay off to keep async logs small.
+  ansible.builtin.command:
+    cmd: >-
+      docker run --rm --name {{ hf_preload_container_name }} --network host
+      -v {{ hf_preload_cache_dir }}:/root/.cache/huggingface
+      -v {{ hf_preload_remote_dir }}/snapshot_download.py:/preload.py:ro
+      {{ '--env-file ' ~ hf_preload_remote_dir ~ '/hf-preload.env' if hf_preload_hf_token | length > 0 else '' }}
+      -e HF_PRELOAD_MODEL_ID={{ hf_preload_model_id }}
+      {{ '-e HF_PRELOAD_REVISION=' ~ hf_preload_revision if hf_preload_revision | length > 0 else '' }}
+      -e HF_HUB_DISABLE_PROGRESS_BARS=1
+      {{ hf_preload_download_image }}
+      sh -c 'pip install --quiet huggingface_hub && python /preload.py'
+  async: "{{ (hf_preload_wait_retries | int) * (hf_preload_wait_delay | int) }}"
+  poll: 0
+  register: hf_preload_job
+  when: hf_preload_mode == 'start'
+
+- name: Remember the preload job id for the wait phase
+  ansible.builtin.set_fact:
+    hf_preload_async_job_id: "{{ hf_preload_job.ansible_job_id }}"
+  when: hf_preload_mode == 'start'
+
+- name: Wait for the checkpoint download to finish
+  # No mode: this ansible-core version restricts async_status mode to
+  # status/cleanup; the default (mode unset) is the polling behavior.
+  ansible.builtin.async_status:
+    jid: "{{ hf_preload_async_job_id }}"
+  register: hf_preload_wait_result
+  until: hf_preload_wait_result.finished | int != 0
+  retries: "{{ hf_preload_wait_retries }}"
+  delay: "{{ hf_preload_wait_delay }}"
+  when: hf_preload_mode == 'wait'

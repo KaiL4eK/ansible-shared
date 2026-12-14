@@ -1,0 +1,45 @@
+---
+# --- Download inputs ---
+# Hugging Face repository to preload into the host cache (required).
+hf_preload_model_id: ""
+# Optional revision pin (commit sha); empty = repo default branch snapshot.
+# A serving engine does not read a pre-downloaded revision automatically
+# (it resolves the repo default branch), so pin the same revision in the
+# serving playbook when this value is set.
+hf_preload_revision: ""
+# start — fire the download as a background async job and return immediately;
+# wait — block on the job started earlier in the same play (async_status poll).
+# The start/wait split lets a playbook overlap this download with other
+# long-running steps (example: pulling the serving image in parallel).
+hf_preload_mode: start
+
+# --- Download container ---
+# Small image that provides the huggingface_hub python API for the download
+# (installed by the download job itself). Keep it tiny so pulling it never
+# competes with the serving image pull.
+hf_preload_download_image: "python:3.13-slim"
+# Container name. Doubles as the idempotency guard: a container with this
+# name still running from an interrupted run is force-removed before a new
+# start (huggingface_hub resumes partially downloaded blobs).
+hf_preload_container_name: "hf-preload-{{ hf_preload_model_id | replace('/', '_') | lower }}"
+
+# --- Host paths ---
+# Host cache directory. Must be the same directory the serving stack mounts
+# as /root/.cache/huggingface (llm/vllm contract: vllm_host_huggingface_cache_dir).
+hf_preload_cache_dir: "/home/{{ ansible_user }}/.cache/huggingface"
+# Role state directory on the host (download script, optional token env file).
+hf_preload_remote_dir: "/home/{{ ansible_user }}/ansible/hf-preload"
+
+# --- Access ---
+# Optional Hugging Face token for gated or rate-limited repositories; leave
+# empty for open ones. Rendered into a 0600 env file, never passed on argv.
+hf_preload_hf_token: ""
+
+# --- Budgets and preflight ---
+# Background job budget and wait tuning: retries * delay is both the wait
+# loop budget and the async job timeout (the job is killed past it).
+hf_preload_wait_retries: 360
+hf_preload_wait_delay: 30
+# Fail-fast preflight: minimum free GiB on the filesystem holding the cache
+# directory (0 disables the check).
+hf_preload_min_free_disk_gb: 0
