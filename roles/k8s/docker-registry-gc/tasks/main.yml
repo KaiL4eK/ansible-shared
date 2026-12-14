@@ -156,6 +156,10 @@
                         value: "{{ k8s_docker_registry_gc_rollout_timeout }}"
                       - name: DELETE_UNTAGGED
                         value: "{{ 'true' if k8s_docker_registry_gc_delete_untagged | bool else 'false' }}"
+                      - name: KUBECTL_MAX_ATTEMPTS
+                        value: "{{ k8s_docker_registry_gc_kubectl_max_attempts | string }}"
+                      - name: KUBECTL_RETRY_BACKOFF_SECONDS
+                        value: "{{ k8s_docker_registry_gc_kubectl_retry_backoff_seconds | string }}"
                     resources: "{{ k8s_docker_registry_gc_resources }}"
                     securityContext:
                       allowPrivilegeEscalation: false

@@ -5,9 +5,7 @@
       - backup_monitoring_source_db_host | length > 0
       - backup_monitoring_source_db_user | length > 0
       - backup_monitoring_db_admin_user | length > 0
-      - backup_monitoring_db_admin_password | length > 0
       - backup_monitoring_check_db_name | length > 0
-      - backup_monitoring_source_db_password | length > 0
       - backup_monitoring_ignored_databases is sequence
       - backup_monitoring_ignored_databases is not string
       - backup_monitoring_ignored_table_data is mapping
@@ -20,6 +18,14 @@
       vault. backup_monitoring_ignored_databases must be a list of database
       names and backup_monitoring_ignored_table_data must be a mapping from
       database name to a list of schema-qualified table names.
+
+- name: Validate PostgreSQL backup credentials
+  ansible.builtin.assert:
+    that:
+      - backup_monitoring_db_admin_password | length > 0
+      - backup_monitoring_source_db_password | length > 0
+  no_log: true
+  diff: false
 
 - name: Assert ignored table data entries are valid
   ansible.builtin.assert:
@@ -117,6 +123,8 @@
         persistence:
           enabled: false
         resources: "{{ backup_monitoring_db_resources }}"
+  no_log: true
+  diff: false
 
 - name: Ensure PostgreSQL backup monitoring backup runtime Secret exists
   kubernetes.core.k8s:
@@ -139,6 +147,7 @@
         SOURCE_DB_NAME: "{{ backup_monitoring_source_db_name }}"
         TEAMS_WEBHOOK_URL: "{{ backup_monitoring_teams_webhook_url }}"
   no_log: true
+  diff: false
 
 - name: Ensure PostgreSQL backup monitoring check runtime Secret exists
   kubernetes.core.k8s:
@@ -162,6 +171,7 @@
         CHECK_DB_NAME: "{{ backup_monitoring_check_db_name }}"
         TEAMS_WEBHOOK_URL: "{{ backup_monitoring_teams_webhook_url }}"
   no_log: true
+  diff: false
 
 - name: Ensure PostgreSQL backup monitoring backup script ConfigMap exists
   kubernetes.core.k8s:
